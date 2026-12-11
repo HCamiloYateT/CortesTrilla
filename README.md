@@ -37,3 +37,5 @@ de parciales a barridos. Los porcentajes están en escala de 0 a 100. Los barrid
 por fecha y número de corte dentro de cada sucursal. Los límites del histórico y los indicadores
 inválidos quedan identificados en `EstadoBarrido`. El saldo disponible de inventario todavía
 requiere su fuente propia.
+
+Consulta el [diccionario y el estado del ETL](docs/etl-trilla.md).

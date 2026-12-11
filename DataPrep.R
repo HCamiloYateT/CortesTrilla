@@ -2,6 +2,7 @@
 
 .llave_entrada <- c("CiaCod", "SucCod", "RegNro")
 .llave_corte <- c("CiaCod", "SucCod", "CorNum")
+.kilos_excelso_referencia <- 70
 
 .estado_diferencia <- function(diferencia, tolerancia) {
   dplyr::case_when(
@@ -18,14 +19,40 @@
   }
 }
 
+.dividir_peso <- function(numerador, denominador) {
+  dplyr::if_else(is.finite(denominador) & denominador > 0, numerador / denominador, NA_real_)
+}
+
+.facturas_vigentes <- function(facturas) {
+  dplyr::filter(facturas, !is.na(FCoRegAnu), toupper(trimws(FCoRegAnu)) != "S")
+}
+
+.factores_factura <- function(facturas) {
+  campos <- c("FFtrCons", "FFtrPasi", "FFtrRipi", "FFtrMerm", "FUniCons", "FUniPasi", "FUniRipi",
+              "FCoPCaNegA", "FCoPCaAutA")
+  vigentes <- .facturas_vigentes(facturas)
+  dplyr::bind_rows(lapply(campos, function(campo) {
+    vigentes |>
+      dplyr::mutate(KilosLinea = as.numeric(FCoKls1), ValorLinea = as.numeric(.data[[campo]]),
+                    Valido = is.finite(KilosLinea) & KilosLinea > 0 & is.finite(ValorLinea)) |>
+      dplyr::group_by(CiaCod, SucCod, RegNro) |>
+      dplyr::summarise(
+        KilosFacturadosValidos = sum(KilosLinea[is.finite(KilosLinea) & KilosLinea > 0]),
+        KilosConFactor = sum(KilosLinea[Valido]),
+        FactorFactura = .dividir_peso(sum(KilosLinea[Valido] * ValorLinea[Valido]), KilosConFactor),
+        .groups = "drop"
+      ) |>
+      dplyr::mutate(Campo = campo, CoberturaFactor = .dividir_peso(KilosConFactor, KilosFacturadosValidos))
+  }))
+}
+
 # Las líneas de factura se consolidan antes del cruce para conservar una fila por entrada.
 PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
   if (!is.numeric(tolerancia) || length(tolerancia) != 1L || !is.finite(tolerancia) || tolerancia < 0) {
     stop("La tolerancia debe ser un número finito no negativo.", call. = FALSE)
   }
   .validar_llave_entrada(regtrn)
-  facturas <- fcotrn1 |>
-    dplyr::filter(!is.na(FCoRegAnu), toupper(trimws(FCoRegAnu)) != "S") |>
+  facturas <- .facturas_vigentes(fcotrn1) |>
     dplyr::group_by(CiaCod, SucCod, RegNro) |>
     dplyr::summarise(
       LineasFactura = dplyr::n(),
@@ -42,9 +69,17 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
       KilosTaraEmp = as.numeric(RegTarEmp),
       KilosImpurezas = as.numeric(RegKlsRec),
       KilosNetos = KilosBrutos - KilosTara - KilosTaraEmp - KilosImpurezas,
+      PctTara = .dividir_peso(KilosTara, KilosBrutos),
+      PctTaraEmp = .dividir_peso(KilosTaraEmp, KilosBrutos),
+      PctImpurezas = .dividir_peso(KilosImpurezas, KilosBrutos),
+      PctDescuentoFisico = .dividir_peso(KilosBrutos - KilosNetos, KilosBrutos),
       KilosBonifDesc = as.numeric(RegAjtKls),
       KilosBonificacion = pmax(KilosBonifDesc, 0),
       KilosDescuento = pmax(-KilosBonifDesc, 0),
+      CategoriaEntrada = dplyr::case_when(
+        KilosBonifDesc > 0 ~ "Bonificación", KilosBonifDesc < 0 ~ "Descuento",
+        KilosBonifDesc == 0 ~ "Sin ajuste", TRUE ~ "Sin dato"
+      ),
       PctBinfDesc = dplyr::if_else(KilosNetos > 0, KilosBonifDesc / KilosNetos, NA_real_),
       KilosNegoc = KilosNetos + KilosBonifDesc,
       KilosNegocSistema = as.numeric(RegKlsNeg),
@@ -126,6 +161,39 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
     )
 }
 
+.factores_por_corte <- function(detalle, factores) {
+  campos <- stats::setNames(c("FFtrCons", "FFtrPasi", "FFtrRipi", "FFtrMerm"),
+                           c("CFtrCons", "CFtrPasi", "CFtrRipi", "CFtrMer"))
+  aportes <- .detalle_elegible(detalle) |>
+    dplyr::mutate(RegNro = CorEntOri, KilosBase = as.numeric(CorDetKls))
+  dplyr::bind_rows(lapply(names(campos), function(campo) {
+    referencia <- factores |>
+      dplyr::filter(Campo == campos[[campo]]) |>
+      dplyr::select(dplyr::all_of(.llave_entrada), FactorFactura)
+    aportes |>
+      dplyr::left_join(referencia, by = .llave_entrada, na_matches = "never", relationship = "many-to-one") |>
+      dplyr::mutate(FactorDetalle = as.numeric(.data[[campo]]),
+                    ParValido = is.finite(FactorDetalle) & is.finite(FactorFactura),
+                    Base = dplyr::if_else(is.finite(KilosBase) & KilosBase > 0, KilosBase, 0),
+                    Neto = dplyr::if_else(is.finite(KilosAsignadosNetos) & KilosAsignadosNetos > 0,
+                                          KilosAsignadosNetos, 0)) |>
+      dplyr::group_by(CiaCod, SucCod, CorNum) |>
+      dplyr::summarise(
+        KilosBaseComparados = sum(Base[ParValido]), KilosNetosComparados = sum(Neto[ParValido]),
+        CoberturaBase = .dividir_peso(KilosBaseComparados, sum(Base)),
+        CoberturaNeta = .dividir_peso(KilosNetosComparados, sum(Neto)),
+        DiferenciaFactorBase = .dividir_peso(
+          sum(Base[ParValido] * (FactorFactura[ParValido] - FactorDetalle[ParValido])), KilosBaseComparados
+        ),
+        DiferenciaFactorNeto = .dividir_peso(
+          sum(Neto[ParValido] * (FactorFactura[ParValido] - FactorDetalle[ParValido])), KilosNetosComparados
+        ),
+        .groups = "drop"
+      ) |>
+      dplyr::mutate(CampoDetalle = campo, CampoFactura = campos[[campo]])
+  }))
+}
+
 # Composición por momento ----
 
 .componentes <- c("Excelso", "Consumo", "Pasilla", "Ripio", "Merma")
@@ -143,8 +211,54 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
   }))
 }
 
+.composicion_entradas <- function(entradas, recibo) {
+  fisico <- recibo |>
+    dplyr::left_join(entradas[c(.llave_entrada, "KilosNetos", "KilosNegoc", "EvaGrsMue")],
+                     by = .llave_entrada, relationship = "many-to-one") |>
+    dplyr::group_by(CiaCod, SucCod, RegNro) |>
+    dplyr::mutate(
+      ProporcionAntes = PctRecibo / 100,
+      DiferenciaMuestra = sum(GramosMuestra) - as.numeric(EvaGrsMue),
+      EstadoMuestra = dplyr::case_when(
+        !is.finite(EvaGrsMue) | EvaGrsMue <= 0 ~ "MUESTRA_INVALIDA",
+        any(!is.finite(GramosMuestra) | GramosMuestra < 0) ~ "GRAMOS_INVALIDOS",
+        abs(DiferenciaMuestra) > 0.01 ~ "MUESTRA_NO_CONCILIA",
+        TRUE ~ "CONCILIADO"
+      ),
+      KilosDespues = dplyr::if_else(
+        Componente == "Merma", KilosNegoc - sum(KilosEstimadosRecibo[Componente != "Merma"]),
+        KilosEstimadosRecibo
+      ),
+      ProporcionDespues = .dividir_peso(KilosDespues, KilosNegoc)
+    ) |>
+    dplyr::ungroup()
+
+  antes <- fisico |>
+    dplyr::transmute(CiaCod, SucCod, RegNro, Componente, Momento = "Antes de bonificar o descontar",
+                     KilosBase = KilosNetos, TipoKilosBase = "Físico", KilosComponente = KilosEstimadosRecibo,
+                     Proporcion = ProporcionAntes, Origen = "Estimado de recibo", Estado = EstadoMuestra,
+                     DiferenciaMuestra,
+                     FactorRendimiento = dplyr::if_else(
+                       Componente == "Excelso", .dividir_peso(.kilos_excelso_referencia, Proporcion), NA_real_
+                     ))
+  despues <- fisico |>
+    dplyr::transmute(CiaCod, SucCod, RegNro, Componente, Momento = "Después de bonificar o descontar",
+                     KilosBase = KilosNegoc, TipoKilosBase = "Negociado", KilosComponente = KilosDespues,
+                     Proporcion = ProporcionDespues, Origen = "Calculado sobre estimación de recibo",
+                     Estado = dplyr::case_when(
+                       EstadoMuestra != "CONCILIADO" ~ EstadoMuestra,
+                       !is.finite(Proporcion) | Proporcion < 0 | Proporcion > 1 ~ "COMPOSICION_COMERCIAL_INVALIDA",
+                       TRUE ~ "CONCILIADO"
+                     ),
+                     DiferenciaMuestra, EfectoNegociacionKilos = KilosDespues - KilosEstimadosRecibo,
+                     FactorRendimiento = dplyr::if_else(
+                       Componente == "Excelso", .dividir_peso(.kilos_excelso_referencia, Proporcion), NA_real_
+                     ))
+  dplyr::bind_rows(antes, despues)
+}
+
 .composicion_asignacion <- function(detalle, entradas, recibo) {
-  pesos <- entradas[c(.llave_entrada, "KilosNetos", "KilosNegoc")]
+  pesos <- entradas[c(.llave_entrada, "KilosNetos", "KilosNegoc", "KilosBonifDesc")]
   .detalle_elegible(detalle) |>
     dplyr::mutate(RegNro = CorEntOri) |>
     dplyr::inner_join(pesos, by = .llave_entrada, na_matches = "never", relationship = "many-to-one") |>
@@ -152,7 +266,10 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
     dplyr::mutate(
       FraccionAsignada = dplyr::if_else(KilosNegoc > 0, as.numeric(CorDetKls) / KilosNegoc, NA_real_),
       KilosFisicosProrrateados = KilosNetos * FraccionAsignada,
+      KilosBonifDescAsignados = KilosBonifDesc * FraccionAsignada,
       KilosEstimadosDesdeRecibo = KilosFisicosProrrateados * PctRecibo / 100,
+      ProporcionSobreFisicoAsignado = .dividir_peso(KilosEstimadosDesdeRecibo, KilosFisicosProrrateados),
+      ProporcionSobreBaseAsignada = .dividir_peso(KilosEstimadosDesdeRecibo, as.numeric(CorDetKls)),
       PctEstimadoSobreAsignado = dplyr::if_else(
         KilosAsignadosNetos > 0, 100 * KilosEstimadosDesdeRecibo / KilosAsignadosNetos, NA_real_
       )
@@ -183,6 +300,7 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
         abs(sum(PctReportado) - 100) > tolerancia ~ "PORCENTAJES_NO_CONCILIAN",
         TRUE ~ "CONCILIADO"
       ),
+      Momento = "Real",
       PctRealCorte = dplyr::if_else(EstadoComposicion == "CONCILIADO", PctReportado, NA_real_),
       KilosRealesCorte = dplyr::if_else(
         EstadoComposicion == "CONCILIADO" & is.finite(KilosReportados) & KilosReportados >= 0,
@@ -260,20 +378,20 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
 
 # Extracción de solo lectura ----
 
-.detalle_completo_cortes <- function(cortes, consulta, columnas) {
-  llaves <- unique(cortes[.llave_corte])
+# Las llaves son numéricas y se consultan en lotes para limitar el tamaño del SQL.
+.consultar_por_llaves <- function(llaves, campo, tabla, consulta, columnas) {
+  llaves <- unique(llaves[c("CiaCod", "SucCod", campo)])
   if (!nrow(llaves)) return(NULL)
   if (anyNA(llaves) || !all(vapply(llaves, function(x) all(grepl("^[0-9]+$", as.character(x))), logical(1)))) {
-    stop("CORTRLL contiene una llave de corte inválida.", call. = FALSE)
+    stop("La consulta por lote recibió llaves inválidas.", call. = FALSE)
   }
   grupos <- split(llaves, list(llaves$CiaCod, llaves$SucCod), drop = TRUE)
-  # Recuperar todo el detalle del corte, incluidas entradas anteriores a la ventana de recibos.
   dplyr::bind_rows(lapply(grupos, function(grupo) {
-    lotes <- split(grupo$CorNum, (seq_len(nrow(grupo)) - 1L) %/% 500L)
+    lotes <- split(grupo[[campo]], (seq_len(nrow(grupo)) - 1L) %/% 500L)
     dplyr::bind_rows(lapply(lotes, function(codigos) {
       consulta(bd = "cafesys", query = sprintf(
-        "SELECT %s FROM CORDET t WHERE t.CiaCod = %s AND t.SucCod = %s AND t.CorNum IN (%s)",
-        columnas, grupo$CiaCod[1L], grupo$SucCod[1L], paste(codigos, collapse = ", ")
+        "SELECT %s FROM %s t WHERE t.CiaCod = %s AND t.SucCod = %s AND t.%s IN (%s)",
+        columnas, tabla, grupo$CiaCod[1L], grupo$SucCod[1L], campo, paste(codigos, collapse = ", ")
       ))
     }))
   }))
@@ -288,20 +406,21 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
   alcance <- "CiaCod = 10 AND SucCod IN (15, 20, 26, 30, 32, 35, 50, 55)"
   recibo <- sprintf("%s AND CEsCod = 'AC' AND RegFchEnt >= '%s'", alcance, format(desde, "%Y-%m-%d"))
   vinculo <- "r.CiaCod = t.CiaCod AND r.SucCod = t.SucCod"
-  regtrn <- consulta(
-    bd = "cafesys",
-    query = paste("SELECT CiaCod, SucCod, RegNro, RBscTiqNro, RegFchEnt, RegHorEnt, CEsCod,",
-                  "TipCaf, CalCod, RegPusCsc, RegKlsBru, RegTarBru, RegTarEmp, RegKlsRec,",
-                  "RegKlsNeg, RegKlsAsi, RegPBDApl, RegAjtKls, RegBul, RegPCaDia, RegPKiDia,",
-                  "EvaPorHum, EvaGrsMue, EvaGrsAlm, EvaGrsMMa, EvaGrsCon, EvaGrsPas, EvaGrsRip",
-                  "FROM REGTRN WHERE", recibo)
+  columnas_entrada <- paste(
+    "CiaCod, SucCod, RegNro, RBscTiqNro, RegFchEnt, RegHorEnt, CEsCod, TipCaf, CalCod, RegPusCsc,",
+    "RegKlsBru, RegTarBru, RegTarEmp, RegKlsRec, RegKlsNeg, RegKlsAsi, RegPBDApl, RegAjtKls,",
+    "RegBul, RegPCaDia, RegPKiDia, EvaPorHum, EvaGrsMue, EvaGrsAlm, EvaGrsMMa, EvaGrsCon, EvaGrsPas, EvaGrsRip"
   )
+  columnas_factura <- paste(
+    "t.CiaCod, t.SucCod, t.RegNro, FCoNro, FCoRen, FCoRegAnu, FCoKls1, FcoAjsOfe,",
+    "FFtrCons, FFtrPasi, FFtrRipi, FFtrMerm, FUniCons, FUniPasi, FUniRipi,",
+    "FCoPCaNegA, FCoPCaAutA, FCoFchRed, FCoValA, FcoOfeOri"
+  )
+  regtrn <- consulta(bd = "cafesys", query = paste("SELECT", columnas_entrada, "FROM REGTRN WHERE", recibo))
   fcotrn1 <- consulta(
     bd = "cafesys",
-    query = paste("SELECT t.CiaCod, t.SucCod, t.RegNro, FCoNro, FCoRen, FCoRegAnu, FCoKls1, FcoAjsOfe,",
-                  "FFtrCons, FFtrPasi, FFtrRipi, FFtrMerm, FUniCons, FUniPasi, FUniRipi",
-                  "FROM FCOTRN1 t WHERE EXISTS (SELECT 1 FROM REGTRN r WHERE", vinculo,
-                  "AND r.RegNro = t.RegNro AND", recibo, ")")
+    query = paste("SELECT", columnas_factura, "FROM FCOTRN1 t WHERE EXISTS (SELECT 1 FROM REGTRN r WHERE",
+                  vinculo, "AND r.RegNro = t.RegNro AND", recibo, ")")
   )
   calidades <- consulta(bd = "cafesys", query = "SELECT TipCaf, CalCod, CalNom FROM CALTRN")
   usos <- consulta(bd = "cafesys", query = "SELECT CiaCod, PusCsc, PusUso FROM BSCUSO WHERE CiaCod = 10")
@@ -309,13 +428,6 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
     SucCod = c(15L, 20L, 26L, 30L, 32L, 35L, 50L, 55L),
     Sucursal = c("Bogotá Bachué", "Medellín", "Popayán", "Armenia", "Arenales", "Pereira", "Bucaramanga", "Huila")
   )
-  regtrn <- regtrn |>
-    dplyr::left_join(sucursales, by = "SucCod", relationship = "many-to-one") |>
-    dplyr::left_join(unique(calidades), by = c("TipCaf", "CalCod"),
-                     na_matches = "never", relationship = "many-to-one") |>
-    dplyr::left_join(unique(usos), by = c("CiaCod", "RegPusCsc" = "PusCsc"),
-                     na_matches = "never", relationship = "many-to-one") |>
-    dplyr::mutate(CalNom = trimws(CalNom), FactorUso = as.numeric(PusUso))
   columnas_detalle <- paste(
     "t.CiaCod, t.SucCod, CorNum, CorDetNum, CorEntOri, CorDetKls, CorDetAjs,",
     "CorTip, CorTipCsc, CorDetEst, CorTrsl, CorSinEnt, CorSinKls, CFtrCons, CFtrPasi, CFtrRipi, CFtrMer"
@@ -332,13 +444,38 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
                   "CorBrrdo, CorEntIni, CorEntFnl, CorEstTri, CorLiqFnl, CTotKlsO, CPorRea, CVlrObt, CorPrmUso",
                   "FROM CORTRLL WHERE", alcance, "AND CorFch >=", sprintf("'%s'", format(desde, "%Y-%m-%d")))
   )
+  detalle_completo <- .consultar_por_llaves(cortrll, "CorNum", "CORDET", consulta, columnas_detalle)
+  if (is.null(detalle_completo)) detalle_completo <- cordet[0, ]
+
+  # Un corte del periodo puede incorporar entradas que no cumplen la ventana inicial de recibo.
+  detalle_historico <- detalle_completo |>
+    dplyr::filter(!is.na(CorEntOri), CorEntOri > 0, toupper(trimws(CorSinEnt)) == "N") |>
+    dplyr::mutate(RegNro = CorEntOri) |>
+    dplyr::anti_join(regtrn, by = .llave_entrada, na_matches = "never")
+  llaves_historicas <- unique(detalle_historico[.llave_entrada])
+  historicas <- .consultar_por_llaves(llaves_historicas, "RegNro", "REGTRN", consulta, columnas_entrada)
+  facturas_historicas <- .consultar_por_llaves(llaves_historicas, "RegNro", "FCOTRN1", consulta, columnas_factura)
+  regtrn <- dplyr::bind_rows(regtrn, historicas)
+  fcotrn1 <- dplyr::bind_rows(fcotrn1, facturas_historicas)
+  cordet <- dplyr::bind_rows(cordet, dplyr::select(detalle_historico, -RegNro))
+  incidencias <- llaves_historicas |>
+    dplyr::anti_join(regtrn, by = .llave_entrada, na_matches = "never") |>
+    dplyr::mutate(Incidencia = "ENTRADA_ORIGEN_NO_ENCONTRADA")
+  regtrn <- regtrn |>
+    dplyr::left_join(sucursales, by = "SucCod", relationship = "many-to-one") |>
+    dplyr::left_join(unique(calidades), by = c("TipCaf", "CalCod"),
+                     na_matches = "never", relationship = "many-to-one") |>
+    dplyr::left_join(unique(usos), by = c("CiaCod", "RegPusCsc" = "PusCsc"),
+                     na_matches = "never", relationship = "many-to-one") |>
+    dplyr::mutate(CalNom = trimws(CalNom), FactorUso = as.numeric(PusUso))
   entradas <- .conciliar_asignacion(PrepararEntradas(regtrn, fcotrn1), cordet, tolerancia = 0.01)
   recibo <- .composicion_recibo(entradas)
   cierre <- .composicion_cierre(cortrll)
-  detalle_completo <- .detalle_completo_cortes(cortrll, consulta, columnas_detalle)
-  if (is.null(detalle_completo)) detalle_completo <- cordet[0, ]
+  factores <- .factores_factura(fcotrn1)
   tablas <- list(entradas = entradas, facturas = fcotrn1, detalle_cortes = cordet, cortes = cortrll,
-       composicion_recibo = recibo,
+       composicion_recibo = recibo, composicion_entradas = .composicion_entradas(entradas, recibo),
+       factores_entradas = factores, factores_cortes = .factores_por_corte(detalle_completo, factores),
+       incidencias = incidencias,
        composicion_asignacion = .composicion_asignacion(cordet, entradas, recibo),
        composicion_cierre = cierre, detalle_cortes_completo = detalle_completo,
        conciliacion_cortes = .conciliar_cortes(cierre, detalle_completo, tolerancia = 0.01),
