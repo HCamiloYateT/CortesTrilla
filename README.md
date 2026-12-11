@@ -49,3 +49,6 @@ activo de trilla. El resultado real que se muestra corresponde a la masa complet
 
 Las vistas de valoración y estimación indican sus fuentes pendientes. La fecha de tiquete, procedencia,
 personas e inventario requieren datos adicionales en el RDS.
+
+Los códigos de entrada, corte y tiquete se filtran con rangos inclusivos. El control de
+embarques utiliza `entradas$CodigoEmbarque` cuando la publicación incluye ese campo.
