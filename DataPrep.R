@@ -60,6 +60,75 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
     )
 }
 
+# Composición por momento ----
+
+.componentes <- c("Excelso", "Consumo", "Pasilla", "Ripio", "Merma")
+
+.composicion_recibo <- function(entradas) {
+  muestra <- as.numeric(entradas$EvaGrsMue)
+  base <- dplyr::if_else(is.finite(muestra) & muestra > 0, muestra, NA_real_)
+  gramos <- list(entradas$EvaGrsMMa, entradas$EvaGrsCon, entradas$EvaGrsPas,
+                 entradas$EvaGrsRip, muestra - as.numeric(entradas$EvaGrsAlm))
+  dplyr::bind_rows(lapply(seq_along(.componentes), function(i) {
+    pct <- 100 * as.numeric(gramos[[i]]) / base
+    dplyr::mutate(entradas[.llave_entrada], Componente = .componentes[i],
+                  GramosMuestra = as.numeric(gramos[[i]]), PctRecibo = pct,
+                  KilosEstimadosRecibo = entradas$KilosNetos * pct / 100)
+  }))
+}
+
+.composicion_asignacion <- function(detalle, entradas, recibo) {
+  pesos <- entradas[c(.llave_entrada, "KilosNetos", "KilosNegoc")]
+  detalle |>
+    dplyr::filter(CorTip == 1, toupper(trimws(CorSinEnt)) == "N") |>
+    dplyr::mutate(RegNro = CorEntOri) |>
+    dplyr::inner_join(pesos, by = .llave_entrada, na_matches = "never", relationship = "many-to-one") |>
+    dplyr::inner_join(recibo, by = .llave_entrada, na_matches = "never", relationship = "many-to-many") |>
+    dplyr::mutate(
+      KilosAsignadosNetos = as.numeric(CorDetKls) + as.numeric(CorDetAjs),
+      FraccionAsignada = dplyr::if_else(KilosNegoc > 0, as.numeric(CorDetKls) / KilosNegoc, NA_real_),
+      KilosFisicosProrrateados = KilosNetos * FraccionAsignada,
+      KilosEstimadosDesdeRecibo = KilosFisicosProrrateados * PctRecibo / 100,
+      PctEstimadoSobreAsignado = dplyr::if_else(
+        KilosAsignadosNetos > 0, 100 * KilosEstimadosDesdeRecibo / KilosAsignadosNetos, NA_real_
+      )
+    )
+}
+
+.composicion_cierre <- function(cortes, tolerancia = 0.01) {
+  cortes |>
+    dplyr::mutate(
+      Revision = as.numeric(CorAjs),
+      Componente = match(toupper(trimws(CorRegNom)), c("PERGAMINO", "CONSUMO", "PASILLA", "RIPIO", "MERMA")),
+      Componente = dplyr::if_else(toupper(trimws(CorRegNom)) == "EXCELSO", 1L, Componente)
+    ) |>
+    dplyr::group_by(CiaCod, SucCod, CorNum) |>
+    dplyr::filter(is.finite(Revision) & Revision == max(c(Revision, -Inf), na.rm = TRUE)) |>
+    dplyr::filter(!is.na(Componente)) |>
+    dplyr::mutate(
+      # El corte auditado confirma cierre en estos dos estados, incluso con fecha final centinela.
+      CierreConfirmado = all(CorEst == 2 & CorLiqFnl == 2, na.rm = FALSE),
+      ComponentesUnicos = dplyr::n() == length(.componentes) && !anyDuplicated(Componente),
+      PctReportado = as.numeric(CPorRea),
+      KilosReportados = as.numeric(CTotKlsO),
+      EstadoComposicion = dplyr::case_when(
+        is.na(CierreConfirmado) ~ "CIERRE_SIN_DATO",
+        !CierreConfirmado ~ "SIN_CIERRE",
+        !ComponentesUnicos ~ "COMPONENTES_INCOMPLETOS_O_REPETIDOS",
+        any(!is.finite(PctReportado) | PctReportado < 0 | PctReportado > 100) ~ "PORCENTAJES_INVALIDOS",
+        abs(sum(PctReportado) - 100) > tolerancia ~ "PORCENTAJES_NO_CONCILIAN",
+        TRUE ~ "CONCILIADO"
+      ),
+      PctRealCorte = dplyr::if_else(EstadoComposicion == "CONCILIADO", PctReportado, NA_real_),
+      KilosRealesCorte = dplyr::if_else(
+        EstadoComposicion == "CONCILIADO" & is.finite(KilosReportados) & KilosReportados >= 0,
+        KilosReportados, NA_real_
+      ),
+      Componente = .componentes[Componente]
+    ) |>
+    dplyr::ungroup()
+}
+
 # Extracción de solo lectura ----
 
 PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafeBD::ConsultaSistema) {
@@ -96,9 +165,13 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
   cortrll <- consulta(
     bd = "syscafe",
     query = paste("SELECT CiaCod, SucCod, CorNum, CorFch, CorReg, CorRegNom, CorAjs, CorEst, TipCaf, CalCod,",
-                  "CorBrrdo, CorEntIni, CorEntFnl, CTotKlsO, CPorRea, CVlrObt, CorPrmUso",
+                  "CorBrrdo, CorEntIni, CorEntFnl, CorEstTri, CorLiqFnl, CTotKlsO, CPorRea, CVlrObt, CorPrmUso",
                   "FROM CORTRLL WHERE", alcance, "AND CorFch >=", sprintf("'%s'", format(desde, "%Y-%m-%d")))
   )
   entradas <- PrepararEntradas(regtrn, fcotrn1)
-  list(entradas = entradas, facturas = fcotrn1, detalle_cortes = cordet, cortes = cortrll)
+  recibo <- .composicion_recibo(entradas)
+  list(entradas = entradas, facturas = fcotrn1, detalle_cortes = cordet, cortes = cortrll,
+       composicion_recibo = recibo,
+       composicion_asignacion = .composicion_asignacion(cordet, entradas, recibo),
+       composicion_cierre = .composicion_cierre(cortrll))
 }
