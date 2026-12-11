@@ -1,11 +1,7 @@
-# Panel contextual ----
+# Filtros generales ----
 
 .ControlbarUI <- function() {
-  bs4Dash::bs4DashControlbar(id = "contexto", skin = "light", overlay = TRUE, width = "320px",
-                            shiny::h2("Fuentes del proceso", class = "h5 px-3 pt-3"),
-                            shiny::tags$dl(
-                              shiny::tags$dt("REGTRN"), shiny::tags$dd("Recibo y evaluación de entradas"),
-                              shiny::tags$dt("CORDET"), shiny::tags$dd("Asignación de entradas a cortes"),
-                              shiny::tags$dt("CORTRLL"), shiny::tags$dd("Resultados y revisiones de cortes")
-                            ))
+  bs4Dash::bs4DashControlbar(id = "contexto", skin = "light", overlay = TRUE, width = "360px",
+                            shiny::div(class = "p-3", shiny::h2("Filtros generales", class = "h5"),
+                                       FiltrosTrillaUI("filtros", .datos_trilla$tablas)))
 }

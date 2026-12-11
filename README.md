@@ -39,3 +39,13 @@ inválidos quedan identificados en `EstadoBarrido`. El saldo disponible de inven
 requiere su fuente propia.
 
 Consulta el [diccionario y el estado del ETL](docs/etl-trilla.md).
+
+## Navegación y filtros
+
+Inicio conserva sus accesos a entradas, masas, asignaciones y barridos. El sidebar agrupa las vistas
+en Entradas, Cortes de trilla y Modelos de estimación. El controlbar mantiene la selección aplicada
+durante la sesión y permite restablecerla. Los filtros de corte relacionan entradas por el detalle
+activo de trilla. El resultado real que se muestra corresponde a la masa completa de cada corte.
+
+Las vistas de valoración y estimación indican sus fuentes pendientes. La fecha de tiquete, procedencia,
+personas e inventario requieren datos adicionales en el RDS.
