@@ -5,7 +5,7 @@
 # Los resultados se imprimen en consola. Las consultas SQL son de lectura.
 
 auditar_entrada <- function(sucursal, entrada, cia = 10, proyecto = ".",
-                            solo_archivos = FALSE, consulta = NULL) {
+                            solo_archivos = FALSE, consulta = NULL, enfocada = FALSE) {
   entero <- function(x) {
     x <- as.character(x)
     if (length(x) != 1L || is.na(x) || !grepl("^[0-9]{1,15}$", x)) {
@@ -89,19 +89,43 @@ auditar_entrada <- function(sucursal, entrada, cia = 10, proyecto = ".",
   reg <- paste(compania, "AND", suc, "AND RegNro =", entrada)
   cortes <- detalle <- recibo <- NULL
 
+  informar_resumen <- function() {
+    resumen <- do.call(rbind, registro)
+    cat("\n--- Resumen ---\n")
+    print(resumen[c("tabla", "origen", "estado", "filas")], row.names = FALSE)
+    invisible(resumen)
+  }
+
   if (!solo_archivos) {
-    recibo <- sql("REGTRN", "cafesys", reg, "Entrada original")
-    sql("FCOTRN1", "cafesys", reg, "Facturas y ajustes, incluidas las anuladas")
+    columnas <- function(...) if (enfocada) paste(c(...), collapse = ", ") else "*"
+    recibo <- sql("REGTRN", "cafesys", reg, "Entrada original",
+                  columnas("RegNro", "RegFchEnt", "CEsCod", "TipCaf", "CalCod", "RegKlsBru", "RegTarBru",
+                           "RegTarEmp", "RegKlsRec", "RegPBDApl", "RegAjtKls", "RegKlsNeg", "RegKlsAsi",
+                           "EvaPorHum", "EvaGrsMue", "EvaGrsAlm", "EvaGrsMMa", "EvaGrsCon", "EvaGrsPas", "EvaGrsRip"))
+    facturas <- sql("FCOTRN1", "cafesys", reg, "Facturas y ajustes, incluidas las anuladas",
+                    columnas("FCoNro", "FCoRen", "FCoRegAnu", "FCoKls1", "FcoAjsOfe", "FCoLotCon",
+                             "FFtrCons", "FFtrPasi", "FFtrRipi", "FFtrMerm"))
     detalle <- sql("CORDET", "cafesys", paste(compania, "AND", suc, "AND CorEntOri =", entrada),
-                   "Coincidencia por sucursal y entrada de origen registrada, todos los tipos")
+                   "Coincidencia por sucursal y entrada de origen registrada, todos los tipos",
+                   columnas("CorNum", "CorDetNum", "CorEntOri", "CorDetEst", "CorTip", "CorTipCsc",
+                            "CorDetKls", "CorDetAjs", "CorTrsl", "CorSinEnt", "CorSinKls"))
+    campos_corte <- columnas("CorNum", "CorFch", "CorAjs", "CorReg", "CorRegNom", "CorEst", "CorEstTri",
+                             "CorLiqFnl", "CorFnlFch", "CorBrrdo", "CorEntIni", "CorEntFnl", "CTotKlsO", "CPorRea")
     cornum <- valores(detalle, "CorNum")
     cortes <- sql("CORTRLL", "syscafe",
                   if (length(cornum)) paste(compania, "AND", suc, "AND", en("CorNum", cornum)) else "1 = 0",
-                  "Cortes vinculados por CORDET, todos los estados y revisiones")
+                  "Cortes vinculados por CORDET, todos los estados y revisiones", campos_corte)
     sql("CORTRLL", "syscafe",
         paste(compania, "AND", suc, "AND", entrada, "BETWEEN CorEntIni AND CorEntFnl"),
         "Cortes cuyo rango contiene la entrada. Coincidencia de rango sin vínculo confirmado.",
-        nombre = "CORTRLL_por_rango")
+        campos_corte, nombre = "CORTRLL_por_rango")
+
+    if (enfocada) {
+      auditar_fuente("conciliacion_kilos", "reglas del DataPrep", "Pesos de recibo, factura y asignación",
+                     function() .conciliar_auditoria(recibo, facturas, detalle),
+                     omitir = is.null(recibo) || nrow(recibo) != 1L)
+      return(informar_resumen())
+    }
 
     sql("CALTRN", "cafesys", pares(recibo, c("TipCaf", "CalCod")), "Calidad y tipo de café")
     sql("BSCUSO", "cafesys", paste(compania, "AND", en("PusCsc", valores(recibo, "RegPusCsc"))),
@@ -221,10 +245,61 @@ auditar_entrada <- function(sucursal, entrada, cia = 10, proyecto = ".",
     d[unique(unlist(anteriores, use.names = FALSE)), , drop = FALSE]
   })
 
-  resumen <- do.call(rbind, registro)
-  cat("\n--- Resumen ---\n")
-  print(resumen[c("tabla", "origen", "estado", "filas")], row.names = FALSE)
-  invisible(resumen)
+  informar_resumen()
+}
+
+.conciliar_auditoria <- function(recibo, facturas, detalle) {
+  sumar <- function(filas, campo) {
+    if (is.null(filas) || !nrow(filas)) return(NA_real_)
+    sum(as.numeric(filas[[campo]]))
+  }
+  vigentes <- if (!is.null(facturas) && nrow(facturas)) {
+    estado <- toupper(trimws(facturas$FCoRegAnu))
+    facturas[which(!is.na(estado) & estado != "S"), , drop = FALSE]
+  }
+  asignaciones <- if (!is.null(detalle) && nrow(detalle)) {
+    detalle[which(detalle$CorTip == 1 & toupper(trimws(detalle$CorSinEnt)) == "N"), , drop = FALSE]
+  }
+  fisico <- with(recibo, RegKlsBru - RegTarBru - RegTarEmp - RegKlsRec)
+  negociado <- fisico + recibo$RegAjtKls
+  ajuste_oferta <- sumar(vigentes, "FcoAjsOfe")
+  kilos_facturados <- sumar(vigentes, "FCoKls1")
+  kilos_detalle <- sumar(asignaciones, "CorDetKls")
+  ajuste_detalle <- sumar(asignaciones, "CorDetAjs")
+  data.frame(
+    KilosNetosFisicos = fisico, RegAjtKls = recibo$RegAjtKls, KilosNegociados = negociado,
+    RegKlsNeg = recibo$RegKlsNeg, DiferenciaRegKlsNeg = negociado - recibo$RegKlsNeg,
+    KilosFacturadosVigentes = kilos_facturados, DiferenciaFacturado = negociado - kilos_facturados,
+    KilosAjusteOferta = ajuste_oferta, KilosNegociadosAjustados = negociado + ajuste_oferta,
+    RegKlsAsi = recibo$RegKlsAsi, KilosDetalleTipo1ConEntrada = kilos_detalle,
+    AjusteDetalleTipo1ConEntrada = ajuste_detalle, KilosNetosAsignadosDetalle = kilos_detalle + ajuste_detalle,
+    DiferenciaRegKlsAsi = recibo$RegKlsAsi - (kilos_detalle + ajuste_detalle)
+  )
+}
+
+# Muestra para comparar entradas recientes con cortes del consolidado.
+auditar_muestra_data_prep <- function(archivo = NULL, consulta = NULL) {
+  muestra <- data.frame(
+    sucursal = c(20, 20, 20, 20, 15, 26, 35, 50, 15, 20, 20, 26, 30, 32, 55),
+    entrada = c(40031, 40930, 40491, 40507, 55437, 33810, 32955, 28637, 58043, 41145,
+                41189, 38078, 57481, 28177, 18328),
+    caso = c("Vínculo confirmado y bonificación de recibo", "Ajuste de oferta y coincidencia por rango",
+             "Rangos superpuestos 2026080 y 2026081", "Rangos superpuestos 2026080 y 2026081",
+             "Rango unitario 2026075", "Rango unitario 2026050", "Barrido de rango unitario 2026047",
+             "Rango unitario 2026062", "Descuento y coincidencia por rango", "Bonificación reportada",
+             "Sin filas de factura en la auditoría anterior", "Sin filas de factura en la auditoría anterior",
+             "Descuento reportado", "Entrada reciente de Arenales", "Coincidencia por rango")
+  )
+  ejecutar <- function() {
+    for (i in seq_len(nrow(muestra))) {
+      cat("\n=== ", muestra$caso[i], " ===\n", sep = "")
+      tryCatch(
+        auditar_entrada(muestra$sucursal[i], muestra$entrada[i], consulta = consulta, enfocada = TRUE),
+        error = function(error) cat("ERROR: ", conditionMessage(error), "\n", sep = "")
+      )
+    }
+  }
+  if (is.null(archivo)) ejecutar() else invisible(capture.output(ejecutar(), file = archivo))
 }
 
 if (sys.nframe() == 0L) {
