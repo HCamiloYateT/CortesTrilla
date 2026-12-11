@@ -98,6 +98,15 @@
 
 .clave_seleccion <- function(entradas) paste(entradas$CiaCod, entradas$SucCod, entradas$RegNro, sep = "/")
 
+# Compatibilidad con instalaciones de racafeCore sin la exportación de la paleta.
+.colores_trilla <- function(n) {
+  if ("colores_corporativos" %in% getNamespaceExports("racafeCore")) {
+    return(racafeGraph::ColoresRacafe(n))
+  }
+  # Colores de Compartido/Styles/tokens.css.
+  c("#DA291C", "#495057", "#198754", "#0D6EFD", "#8A4300")[seq_len(n)]
+}
+
 .grafica_trilla <- function(id, datos) {
   if (id == "entradas") {
     serie <- datos$entradas |>
@@ -106,13 +115,13 @@
       dplyr::summarise(Kilos = sum(KilosNetos), .groups = "drop")
     shiny::validate(shiny::need(nrow(serie), "Sin kilos físicos para los filtros seleccionados."))
     return(plotly::plot_ly(serie, x = ~Fecha, y = ~Kilos, type = "bar",
-                           marker = list(color = racafeGraph::ColoresRacafe(1L)[1L])))
+                           marker = list(color = .colores_trilla(1L)[1L])))
   }
   serie <- if (id == "entrada_individual") datos$composicion_entradas else datos$composicion_masa
   if (id == "entrada_individual" && !is.null(serie)) serie$Porcentaje <- 100 * serie$Proporcion
   shiny::validate(shiny::need(nrow(as.data.frame(serie)), "Sin composición para la selección."))
   plotly::plot_ly(serie, x = ~Momento, y = ~Porcentaje, color = ~Componente, type = "bar",
-                  colors = racafeGraph::ColoresRacafe(5L)) |>
+                  colors = .colores_trilla(5L)) |>
     plotly::layout(barmode = "stack", xaxis = list(title = ""), yaxis = list(title = "% de la base"))
 }
 
@@ -127,7 +136,7 @@
   shiny::validate(shiny::need(total > 0, "Sin cortes con composición real completa."))
   completos$Porcentaje <- 100 * completos$Kilos / total
   plotly::plot_ly(completos, x = ~Componente, y = ~Porcentaje, type = "bar", color = ~Componente,
-                  colors = racafeGraph::ColoresRacafe(5L), showlegend = FALSE) |>
+                  colors = .colores_trilla(5L), showlegend = FALSE) |>
     plotly::layout(xaxis = list(title = ""), yaxis = list(title = "% de kilos reales"))
 }
 
