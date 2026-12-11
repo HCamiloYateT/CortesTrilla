@@ -8,6 +8,12 @@
   datos[as.character(datos[[campo]]) %in% valores, , drop = FALSE]
 }
 
+.filtrar_codigo <- function(datos, campo, rango) {
+  if (is.null(rango)) return(datos)
+  codigo <- suppressWarnings(as.numeric(as.character(datos[[campo]])))
+  datos[which(is.finite(codigo) & codigo >= rango[1L] & codigo <= rango[2L]), , drop = FALSE]
+}
+
 .filtrar_fecha <- function(datos, campo, rango) {
   if (is.null(rango)) return(datos)
   fecha <- as.Date(datos[[campo]])
@@ -17,8 +23,11 @@
 .FiltrarDatosTrilla <- function(tablas, filtros = list()) {
   if (is.null(tablas)) return(NULL)
   entradas <- .filtrar_valores(tablas$entradas, "SucCod", filtros$sucursales)
-  entradas <- .filtrar_valores(entradas, "RegNro", filtros$entradas)
-  entradas <- .filtrar_valores(entradas, "RBscTiqNro", filtros$tiquetes)
+  entradas <- .filtrar_codigo(entradas, "RegNro", filtros$entradas)
+  entradas <- .filtrar_codigo(entradas, "RBscTiqNro", filtros$tiquetes)
+  if ("CodigoEmbarque" %in% names(entradas)) {
+    entradas <- .filtrar_codigo(entradas, "CodigoEmbarque", filtros$embarques)
+  }
   entradas <- .filtrar_valores(entradas, "TipCaf", filtros$tipos)
   if (!is.null(filtros$calidades)) {
     calidad <- paste(entradas$TipCaf, entradas$CalCod, sep = ":")
@@ -27,12 +36,12 @@
   entradas <- .filtrar_fecha(entradas, "RegFchEnt", filtros$fechas_entrada)
 
   cortes <- .filtrar_valores(tablas$cortes, "SucCod", filtros$sucursales)
-  cortes <- .filtrar_valores(cortes, "CorNum", filtros$cortes)
+  cortes <- .filtrar_codigo(cortes, "CorNum", filtros$cortes)
   cortes <- .filtrar_fecha(cortes, "CorFch", filtros$fechas_corte)
   detalle <- tablas$detalle_cortes |>
     dplyr::filter(CorTip == 1, toupper(trimws(CorDetEst)) == "AC", toupper(trimws(CorSinEnt)) == "N") |>
     dplyr::mutate(RegNro = CorEntOri)
-  por_entrada <- any(!vapply(filtros[c("entradas", "tiquetes", "tipos", "calidades", "fechas_entrada")],
+  por_entrada <- any(!vapply(filtros[c("entradas", "tiquetes", "embarques", "tipos", "calidades", "fechas_entrada")],
                              is.null, logical(1)))
   por_corte <- !is.null(filtros$cortes) || !is.null(filtros$fechas_corte)
   por_llave <- function(datos, universo, llave) dplyr::semi_join(datos, universo, by = llave, na_matches = "never")
