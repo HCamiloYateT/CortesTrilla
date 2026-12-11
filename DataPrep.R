@@ -1,6 +1,7 @@
 # Preparación de entradas y conciliación de pesos ----
 
 .llave_entrada <- c("CiaCod", "SucCod", "RegNro")
+.llave_corte <- c("CiaCod", "SucCod", "CorNum")
 
 .estado_diferencia <- function(diferencia, tolerancia) {
   dplyr::case_when(
@@ -60,6 +61,71 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
     )
 }
 
+# Conciliación del detalle ----
+
+.detalle_elegible <- function(detalle) {
+  detalle |>
+    dplyr::filter(!is.na(CorNum), CorTip == 1,
+                  toupper(trimws(CorSinEnt)) == "N", toupper(trimws(CorDetEst)) == "AC") |>
+    dplyr::mutate(KilosAsignadosNetos = as.numeric(CorDetKls) + as.numeric(CorDetAjs))
+}
+
+.conciliar_asignacion <- function(entradas, detalle, tolerancia) {
+  vinculos <- detalle |>
+    dplyr::group_by(CiaCod, SucCod, RegNro = CorEntOri) |>
+    dplyr::summarise(FilasDetalle = dplyr::n(), .groups = "drop")
+  asignaciones <- .detalle_elegible(detalle) |>
+    dplyr::group_by(CiaCod, SucCod, RegNro = CorEntOri) |>
+    dplyr::summarise(
+      CortesConAsignacion = dplyr::n_distinct(CorNum, na.rm = TRUE),
+      KilosBaseDetalle = sum(as.numeric(CorDetKls)),
+      KilosAjusteDetalle = sum(as.numeric(CorDetAjs)),
+      KilosNetosAsignadosDetalle = sum(KilosAsignadosNetos),
+      .groups = "drop"
+    )
+  entradas |>
+    dplyr::left_join(vinculos, by = .llave_entrada, na_matches = "never", relationship = "one-to-one") |>
+    dplyr::left_join(asignaciones, by = .llave_entrada, na_matches = "never", relationship = "one-to-one") |>
+    dplyr::mutate(
+      FilasDetalle = dplyr::coalesce(FilasDetalle, 0L),
+      EstadoVinculoCorte = dplyr::case_when(
+        FilasDetalle == 0L ~ "SIN_VINCULO",
+        is.na(CortesConAsignacion) | CortesConAsignacion == 0L ~ "SIN_DETALLE_ELEGIBLE",
+        TRUE ~ "VINCULADO"
+      ),
+      CortesConAsignacion = dplyr::coalesce(CortesConAsignacion, 0L),
+      DifAsignacionSistema = KilosAsignadosSistema - KilosNetosAsignadosDetalle,
+      EstadoAsignacionSistema = .estado_diferencia(DifAsignacionSistema, tolerancia)
+    )
+}
+
+.conciliar_cortes <- function(cierre, detalle, tolerancia) {
+  # El balance usa detalles activos del tipo de trilla, incluidos los registros sin entrada.
+  asignaciones <- detalle |>
+    dplyr::filter(CorTip == 1, toupper(trimws(CorDetEst)) == "AC") |>
+    dplyr::group_by(CiaCod, SucCod, CorNum) |>
+    dplyr::summarise(
+      FilasDetalleCorte = dplyr::n(),
+      KilosBaseDetalleCorte = sum(as.numeric(CorDetKls)),
+      KilosAjusteDetalleCorte = sum(as.numeric(CorDetAjs)),
+      KilosSinEntradaCorte = sum(as.numeric(CorSinKls)),
+      .groups = "drop"
+    )
+  cierre |>
+    dplyr::group_by(CiaCod, SucCod, CorNum) |>
+    dplyr::summarise(
+      Revision = dplyr::first(Revision), CierreConfirmado = dplyr::first(CierreConfirmado),
+      EstadoComposicion = dplyr::first(EstadoComposicion),
+      KilosRealesCierre = sum(KilosRealesCorte), .groups = "drop"
+    ) |>
+    dplyr::full_join(asignaciones, by = .llave_corte, na_matches = "never", relationship = "one-to-one") |>
+    dplyr::mutate(
+      KilosNetosDetalleCorte = KilosBaseDetalleCorte + KilosAjusteDetalleCorte,
+      DifDetalleVsCierre = KilosNetosDetalleCorte - KilosRealesCierre,
+      EstadoBalanceCorte = .estado_diferencia(DifDetalleVsCierre, tolerancia)
+    )
+}
+
 # Composición por momento ----
 
 .componentes <- c("Excelso", "Consumo", "Pasilla", "Ripio", "Merma")
@@ -79,13 +145,11 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
 
 .composicion_asignacion <- function(detalle, entradas, recibo) {
   pesos <- entradas[c(.llave_entrada, "KilosNetos", "KilosNegoc")]
-  detalle |>
-    dplyr::filter(CorTip == 1, toupper(trimws(CorSinEnt)) == "N") |>
+  .detalle_elegible(detalle) |>
     dplyr::mutate(RegNro = CorEntOri) |>
     dplyr::inner_join(pesos, by = .llave_entrada, na_matches = "never", relationship = "many-to-one") |>
     dplyr::inner_join(recibo, by = .llave_entrada, na_matches = "never", relationship = "many-to-many") |>
     dplyr::mutate(
-      KilosAsignadosNetos = as.numeric(CorDetKls) + as.numeric(CorDetAjs),
       FraccionAsignada = dplyr::if_else(KilosNegoc > 0, as.numeric(CorDetKls) / KilosNegoc, NA_real_),
       KilosFisicosProrrateados = KilosNetos * FraccionAsignada,
       KilosEstimadosDesdeRecibo = KilosFisicosProrrateados * PctRecibo / 100,
@@ -131,13 +195,32 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
 
 # Extracción de solo lectura ----
 
+.detalle_completo_cortes <- function(cortes, consulta, columnas) {
+  llaves <- unique(cortes[.llave_corte])
+  if (!nrow(llaves)) return(NULL)
+  if (anyNA(llaves) || !all(vapply(llaves, function(x) all(grepl("^[0-9]+$", as.character(x))), logical(1)))) {
+    stop("CORTRLL contiene una llave de corte inválida.", call. = FALSE)
+  }
+  grupos <- split(llaves, list(llaves$CiaCod, llaves$SucCod), drop = TRUE)
+  # Recuperar todo el detalle del corte, incluidas entradas anteriores a la ventana de recibos.
+  dplyr::bind_rows(lapply(grupos, function(grupo) {
+    lotes <- split(grupo$CorNum, (seq_len(nrow(grupo)) - 1L) %/% 500L)
+    dplyr::bind_rows(lapply(lotes, function(codigos) {
+      consulta(bd = "cafesys", query = sprintf(
+        "SELECT %s FROM CORDET t WHERE t.CiaCod = %s AND t.SucCod = %s AND t.CorNum IN (%s)",
+        columnas, grupo$CiaCod[1L], grupo$SucCod[1L], paste(codigos, collapse = ", ")
+      ))
+    }))
+  }))
+}
+
 PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafeBD::ConsultaSistema) {
   desde <- as.Date(desde)
   if (length(desde) != 1L || is.na(desde) || !is.finite(as.numeric(desde))) {
     stop("Indique una fecha inicial válida.", call. = FALSE)
   }
-  # Se conserva el universo de compañía, sucursales y estado de la preparación anterior.
-  alcance <- "CiaCod = 10 AND SucCod IN (15, 20, 26, 30, 35, 50, 55)"
+  # Se incluye Arenales en el universo auditado. Trilladora 12 queda fuera.
+  alcance <- "CiaCod = 10 AND SucCod IN (15, 20, 26, 30, 32, 35, 50, 55)"
   recibo <- sprintf("%s AND CEsCod = 'AC' AND RegFchEnt >= '%s'", alcance, format(desde, "%Y-%m-%d"))
   vinculo <- "r.CiaCod = t.CiaCod AND r.SucCod = t.SucCod"
   regtrn <- consulta(
@@ -155,10 +238,13 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
                   "FROM FCOTRN1 t WHERE EXISTS (SELECT 1 FROM REGTRN r WHERE", vinculo,
                   "AND r.RegNro = t.RegNro AND", recibo, ")")
   )
+  columnas_detalle <- paste(
+    "t.CiaCod, t.SucCod, CorNum, CorDetNum, CorEntOri, CorDetKls, CorDetAjs,",
+    "CorTip, CorTipCsc, CorDetEst, CorTrsl, CorSinEnt, CorSinKls, CFtrCons, CFtrPasi, CFtrRipi, CFtrMer"
+  )
   cordet <- consulta(
     bd = "cafesys",
-    query = paste("SELECT t.CiaCod, t.SucCod, CorNum, CorDetNum, CorEntOri, CorDetKls, CorDetAjs,",
-                  "CorTip, CorTipCsc, CorDetEst, CorTrsl, CorSinEnt, CorSinKls, CFtrCons, CFtrPasi, CFtrRipi, CFtrMer",
+    query = paste("SELECT", columnas_detalle,
                   "FROM CORDET t WHERE EXISTS (SELECT 1 FROM REGTRN r WHERE", vinculo,
                   "AND r.RegNro = t.CorEntOri AND", recibo, ")")
   )
@@ -168,10 +254,14 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
                   "CorBrrdo, CorEntIni, CorEntFnl, CorEstTri, CorLiqFnl, CTotKlsO, CPorRea, CVlrObt, CorPrmUso",
                   "FROM CORTRLL WHERE", alcance, "AND CorFch >=", sprintf("'%s'", format(desde, "%Y-%m-%d")))
   )
-  entradas <- PrepararEntradas(regtrn, fcotrn1)
+  entradas <- .conciliar_asignacion(PrepararEntradas(regtrn, fcotrn1), cordet, tolerancia = 0.01)
   recibo <- .composicion_recibo(entradas)
+  cierre <- .composicion_cierre(cortrll)
+  detalle_completo <- .detalle_completo_cortes(cortrll, consulta, columnas_detalle)
+  if (is.null(detalle_completo)) detalle_completo <- cordet[0, ]
   list(entradas = entradas, facturas = fcotrn1, detalle_cortes = cordet, cortes = cortrll,
        composicion_recibo = recibo,
        composicion_asignacion = .composicion_asignacion(cordet, entradas, recibo),
-       composicion_cierre = .composicion_cierre(cortrll))
+       composicion_cierre = cierre, detalle_cortes_completo = detalle_completo,
+       conciliacion_cortes = .conciliar_cortes(cierre, detalle_completo, tolerancia = 0.01))
 }
