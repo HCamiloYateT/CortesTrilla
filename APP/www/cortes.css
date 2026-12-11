@@ -1,0 +1,54 @@
+.cortes-vista {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: clamp(1rem, 3vw, 2.5rem) 0.75rem;
+}
+
+.cortes-vista h1 {
+  margin-bottom: 0.5rem;
+}
+
+.cortes-intro {
+  color: #53595f;
+  margin-bottom: 1.5rem;
+}
+
+.cortes-vistas {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+}
+
+.cortes-vistas .rcm-tarjeta {
+  height: 100%;
+  padding: 1rem 4.5rem 1rem 1rem;
+}
+
+.cortes-vistas .rcm-tarjeta .rcm-tarjeta-title {
+  color: inherit;
+  font-size: 1rem;
+  font-weight: 600;
+  gap: 0.5rem;
+  padding-right: 0;
+}
+
+.cortes-vistas .rcm-tarjeta-description {
+  color: #53595f;
+  font-size: 0.875rem;
+}
+
+.cortes-vistas .rcm-tarjeta .rcm-tarjeta-action {
+  top: 1rem;
+  right: 1rem;
+  width: 44px;
+  height: 44px;
+  font-size: 0.875rem;
+}
+
+.cortes-vistas .rcm-tarjeta-value:empty {
+  display: none;
+}
+
+#contexto dl {
+  padding: 0 1rem;
+}
