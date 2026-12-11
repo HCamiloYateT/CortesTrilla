@@ -19,3 +19,21 @@ sin conexión, define `RACAFE_SHARED_PATH` con la ruta absoluta a un checkout lo
 El layout sigue la separación de `global.R`, `ui.R`, `server.R` y `misc/ui/` de CRM_Diferenciados
 y PlantillaBs4Dash. Las vistas se definen en `APP/misc/config/vistas.R` y las tarjetas de navegación
 en `APP/misc/modules/inicio.R`. Esta versión inicia sin conexión a bases de datos.
+
+## Preparar y publicar los datos
+
+Con `racafeBD`, `dplyr` y las credenciales de lectura configuradas, ejecuta desde la raíz:
+
+```sh
+Rscript DataPrep.R
+```
+
+La salida es `APP/data/trilla.rds`. También puedes indicar la ruta de salida y la fecha inicial
+como argumentos. Shiny lee el archivo al arrancar, sin abrir conexiones a la base de datos.
+
+El RDS conserva entradas, facturas, detalle vinculado por entrada, detalle completo por corte,
+cortes y revisiones, composición en cada momento, conciliación por corte y correspondencia
+de parciales a barridos. Los porcentajes están en escala de 0 a 100. Los barridos se reconstruyen
+por fecha y número de corte dentro de cada sucursal. Los límites del histórico y los indicadores
+inválidos quedan identificados en `EstadoBarrido`. El saldo disponible de inventario todavía
+requiere su fuente propia.

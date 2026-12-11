@@ -193,6 +193,71 @@ PrepararEntradas <- function(regtrn, fcotrn1, tolerancia = 0.01) {
     dplyr::ungroup()
 }
 
+# Barridos y correspondencia con cortes parciales ----
+
+.preparar_barridos <- function(cierre) {
+  cierre <- cierre |> dplyr::filter(is.na(CorEst) | CorEst != 3)
+  parciales <- cierre |>
+    dplyr::group_by(CiaCod, SucCod, CorNum) |>
+    dplyr::summarise(
+      CorFch = if (dplyr::n_distinct(CorFch) == 1L) as.Date(dplyr::first(CorFch)) else as.Date(NA),
+      Indicador = if (dplyr::n_distinct(CorBrrdo) == 1L) toupper(trimws(dplyr::first(CorBrrdo))) else NA_character_,
+      .groups = "drop"
+    ) |>
+    dplyr::group_by(CiaCod, SucCod) |>
+    dplyr::arrange(CorFch, CorNum, .by_group = TRUE) |>
+    dplyr::mutate(
+      Indicador = dplyr::if_else(!is.na(CorFch) & Indicador %in% c("N", "S"), Indicador, "?"),
+      Anterior = dplyr::lag(Indicador, default = "?"),
+      InicioConfirmado = Indicador == "N" & Anterior == "S",
+      InicioGrupo = dplyr::row_number() == 1L | InicioConfirmado | Indicador == "?" | Anterior == "?",
+      Grupo = cumsum(InicioGrupo)
+    ) |>
+    dplyr::ungroup()
+  barridos <- parciales |>
+    dplyr::group_by(CiaCod, SucCod, Grupo) |>
+    dplyr::summarise(
+      PrimerCorNum = dplyr::first(CorNum), UltimoCorNum = dplyr::last(CorNum),
+      FechaInicio = dplyr::first(CorFch), FechaFin = dplyr::last(CorFch),
+      CortesParciales = dplyr::n(), InicioConfirmado = dplyr::first(InicioConfirmado),
+      IncluyeN = any(Indicador == "N"), TerminaEnS = dplyr::last(Indicador) == "S",
+      IndicadorInvalido = any(Indicador == "?"), .groups = "drop"
+    ) |>
+    dplyr::group_by(CiaCod, SucCod) |>
+    dplyr::mutate(
+      IdBarrido = paste(CiaCod, SucCod, PrimerCorNum, sep = "-"),
+      EstadoBarrido = dplyr::case_when(
+        IndicadorInvalido ~ "REVISAR_INDICADOR",
+        !IncluyeN ~ "SOLO_CIERRE",
+        !InicioConfirmado ~ "INICIO_NO_VERIFICADO",
+        !TerminaEnS ~ "EN_CURSO",
+        !dplyr::lead(InicioConfirmado, default = FALSE) ~ "CIERRE_AL_LIMITE",
+        TRUE ~ "COMPLETO"
+      )
+    ) |>
+    dplyr::ungroup()
+  mapa <- parciales |>
+    dplyr::left_join(barridos[c("CiaCod", "SucCod", "Grupo", "IdBarrido")],
+                     by = c("CiaCod", "SucCod", "Grupo"), relationship = "many-to-one") |>
+    dplyr::select(CiaCod, SucCod, CorNum, CorFch, Indicador, IdBarrido)
+  composicion <- cierre |>
+    dplyr::inner_join(mapa[c(.llave_corte, "IdBarrido")], by = .llave_corte, relationship = "many-to-one") |>
+    dplyr::group_by(IdBarrido, Componente) |>
+    dplyr::summarise(
+      CortesConKilos = dplyr::n_distinct(CorNum[!is.na(KilosRealesCorte)]),
+      KilosComponente = sum(KilosRealesCorte), .groups = "drop"
+    ) |>
+    dplyr::left_join(barridos[c("IdBarrido", "CortesParciales")], by = "IdBarrido", relationship = "many-to-one") |>
+    dplyr::group_by(IdBarrido) |>
+    dplyr::mutate(
+      ComposicionDisponible = dplyr::n() == length(.componentes) && all(CortesConKilos == CortesParciales),
+      KilosBarrido = dplyr::if_else(ComposicionDisponible, sum(KilosComponente), NA_real_),
+      PctRealBarrido = dplyr::if_else(KilosBarrido > 0, 100 * KilosComponente / KilosBarrido, NA_real_)
+    ) |>
+    dplyr::ungroup()
+  list(barridos = barridos, cortes_barrido = mapa, composicion_barrido = composicion)
+}
+
 # Extracción de solo lectura ----
 
 .detalle_completo_cortes <- function(cortes, consulta, columnas) {
@@ -238,6 +303,19 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
                   "FROM FCOTRN1 t WHERE EXISTS (SELECT 1 FROM REGTRN r WHERE", vinculo,
                   "AND r.RegNro = t.RegNro AND", recibo, ")")
   )
+  calidades <- consulta(bd = "cafesys", query = "SELECT TipCaf, CalCod, CalNom FROM CALTRN")
+  usos <- consulta(bd = "cafesys", query = "SELECT CiaCod, PusCsc, PusUso FROM BSCUSO WHERE CiaCod = 10")
+  sucursales <- data.frame(
+    SucCod = c(15L, 20L, 26L, 30L, 32L, 35L, 50L, 55L),
+    Sucursal = c("Bogotá Bachué", "Medellín", "Popayán", "Armenia", "Arenales", "Pereira", "Bucaramanga", "Huila")
+  )
+  regtrn <- regtrn |>
+    dplyr::left_join(sucursales, by = "SucCod", relationship = "many-to-one") |>
+    dplyr::left_join(unique(calidades), by = c("TipCaf", "CalCod"),
+                     na_matches = "never", relationship = "many-to-one") |>
+    dplyr::left_join(unique(usos), by = c("CiaCod", "RegPusCsc" = "PusCsc"),
+                     na_matches = "never", relationship = "many-to-one") |>
+    dplyr::mutate(CalNom = trimws(CalNom), FactorUso = as.numeric(PusUso))
   columnas_detalle <- paste(
     "t.CiaCod, t.SucCod, CorNum, CorDetNum, CorEntOri, CorDetKls, CorDetAjs,",
     "CorTip, CorTipCsc, CorDetEst, CorTrsl, CorSinEnt, CorSinKls, CFtrCons, CFtrPasi, CFtrRipi, CFtrMer"
@@ -259,9 +337,41 @@ PrepararDatosTrilla <- function(desde = as.Date("2020-01-01"), consulta = racafe
   cierre <- .composicion_cierre(cortrll)
   detalle_completo <- .detalle_completo_cortes(cortrll, consulta, columnas_detalle)
   if (is.null(detalle_completo)) detalle_completo <- cordet[0, ]
-  list(entradas = entradas, facturas = fcotrn1, detalle_cortes = cordet, cortes = cortrll,
+  tablas <- list(entradas = entradas, facturas = fcotrn1, detalle_cortes = cordet, cortes = cortrll,
        composicion_recibo = recibo,
        composicion_asignacion = .composicion_asignacion(cordet, entradas, recibo),
        composicion_cierre = cierre, detalle_cortes_completo = detalle_completo,
-       conciliacion_cortes = .conciliar_cortes(cierre, detalle_completo, tolerancia = 0.01))
+       conciliacion_cortes = .conciliar_cortes(cierre, detalle_completo, tolerancia = 0.01),
+       sucursales = sucursales, calidades = calidades, usos_bascula = usos)
+  c(tablas, .preparar_barridos(cierre))
+}
+
+# Publicación para Shiny ----
+
+PublicarDatosTrilla <- function(archivo = file.path("APP", "data", "trilla.rds"),
+                               desde = as.Date("2020-01-01"), consulta = racafeBD::ConsultaSistema) {
+  datos <- PrepararDatosTrilla(desde, consulta)
+  publicacion <- list(
+    version_esquema = 1L, fecha_generacion = Sys.time(), desde = as.Date(desde),
+    orden_barridos = c("CiaCod", "SucCod", "CorFch", "CorNum"),
+    tablas = datos
+  )
+  directorio <- dirname(archivo)
+  if (!dir.exists(directorio)) dir.create(directorio, recursive = TRUE)
+  temporal <- tempfile(".trilla-", tmpdir = directorio, fileext = ".rds")
+  on.exit(unlink(temporal), add = TRUE)
+  saveRDS(publicacion, temporal)
+  if (!file.rename(temporal, archivo)) {
+    stop("No se pudo publicar el RDS en ", archivo, call. = FALSE)
+  }
+  message("Datos de trilla publicados en ", normalizePath(archivo))
+  invisible(publicacion)
+}
+
+if (sys.nframe() == 0L) {
+  args <- commandArgs(trailingOnly = TRUE)
+  if (length(args) > 2L) stop("Uso: Rscript DataPrep.R [archivo.rds] [AAAA-MM-DD]", call. = FALSE)
+  if (!length(args)) PublicarDatosTrilla()
+  if (length(args) == 1L) PublicarDatosTrilla(archivo = args[1L])
+  if (length(args) == 2L) PublicarDatosTrilla(archivo = args[1L], desde = args[2L])
 }

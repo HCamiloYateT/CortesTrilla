@@ -43,3 +43,7 @@ if (nzchar(.compartido)) {
 if (length(.modulos$fallidos)) {
   stop("No se pudieron cargar: ", paste(.modulos$fallidos, collapse = ", "), call. = FALSE)
 }
+
+# Publicación local ----
+
+.datos_trilla <- LeerDatosTrilla()
